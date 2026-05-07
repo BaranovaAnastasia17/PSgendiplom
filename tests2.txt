@@ -1,0 +1,470 @@
+package com.example.diplomagen
+
+import javafx.collections.FXCollections
+import javafx.beans.property.SimpleStringProperty
+import javafx.event.ActionEvent
+import javafx.fxml.FXML
+import javafx.scene.control.*
+import javafx.scene.control.cell.ComboBoxTableCell
+import javafx.stage.FileChooser
+import javafx.stage.Stage
+import org.apache.poi.ss.usermodel.*
+import org.apache.poi.ss.usermodel.Cell
+import org.apache.poi.xssf.usermodel.XSSFWorkbook
+import org.apache.poi.xwpf.usermodel.XWPFDocument
+import org.apache.poi.xwpf.usermodel.XWPFParagraph
+import java.io.*
+
+class HelloController {
+
+    @FXML
+    private lateinit var certNumb: TextField  // Текстовое поле, где показываем numberCert
+
+    @FXML
+    private lateinit var matchingTableView: TableView<MatchingSubject>
+    @FXML
+    private lateinit var docxSubjectCol: TableColumn<MatchingSubject, String>
+    @FXML
+    private lateinit var xlsxSubjectCol: TableColumn<MatchingSubject, String>
+
+    @FXML
+    private lateinit var unmatchedTableView: TableView<Errors> // в эту таблицу выведем unmatched предметы
+
+    // ------------------------------------------------------------------------
+    // Вспомогательные поля
+    // ------------------------------------------------------------------------
+
+    // Храним текущее значение "номера сертификата"
+    private var numberCert: Int? = null
+
+    // Список, который отображается в matchingTableView для ручного сопоставления
+    private val manualMatchingList = FXCollections.observableArrayList<MatchingSubject>()
+
+    // Автоматически совпавшие предметы (docx -> xlsx)
+    private val autoMapping = mutableMapOf<String, String>()
+
+    // ------------------------------------------------------------------------
+    // Инициализация контроллера (вызывается после FXML-загрузки)
+    // ------------------------------------------------------------------------
+    @FXML
+    fun initialize() {
+        // Инициализация таблицы «ручного сопоставления»
+        initMatchingTable()
+
+        // Читаем начальное число сертификатов из файла
+        val file = File("numberOfCertificate.txt")
+        if (file.exists()) {
+            val reader = BufferedReader(FileReader(file))
+            numberCert = reader.readLine().toIntOrNull()
+            reader.close()
+        }
+        // Если в файле нет данных или что-то пошло не так - начнём с 1
+        if (numberCert == null) {
+            numberCert = 1
+        }
+
+        // Показать это значение в TextField
+        certNumb.text = numberCert.toString()
+
+        // По желанию, можем сразу сделать автоматическое чтение предметов
+        // и формирование «unmatched» для ручного сопоставления
+        compareSubjects()
+    }
+
+    // ------------------------------------------------------------------------
+    // Настройка matchingTableView
+    // ------------------------------------------------------------------------
+    private fun initMatchingTable() {
+        matchingTableView.isEditable = true  // Таблица должна быть редактируемой
+
+        // Колонка 1: предмет из docx (read-only)
+        docxSubjectCol.setCellValueFactory { cellData ->
+            SimpleStringProperty(cellData.value.docxSubject)
+        }
+
+        // Колонка 2: предмет из xlsx (ComboBox)
+        xlsxSubjectCol.setCellValueFactory { cellData ->
+            SimpleStringProperty(cellData.value.xlsxSubject ?: "")
+        }
+
+        // Пока оставим фабрику пустую, мы её обновим позже (fillComboBoxInTable)
+
+
+        // Когда пользователь выбрал значение в ComboBox, фиксируем в модели
+        xlsxSubjectCol.setOnEditCommit { event ->
+            val rowIndex = event.tablePosition.row
+            val newValue = event.newValue
+            manualMatchingList[rowIndex].xlsxSubject = newValue
+        }
+    }
+
+    /**
+     * Заполняет ComboBox в колонке "xlsxSubjectCol" списком возможных предметов
+     * (обычно unmatchedXlsx).
+     */
+    private fun fillComboBoxInTable(xlsxVariants: List<String>) {
+        xlsxSubjectCol.cellFactory = ComboBoxTableCell.forTableColumn(*xlsxVariants.toTypedArray())
+    }
+
+    // ------------------------------------------------------------------------
+    // Сравнение предметов из docx и xlsx: автосопоставление + ручное
+    // ------------------------------------------------------------------------
+    fun compareSubjects() {
+        val docxSubjects = getDocxSubjects("data/template.docx")
+        val xlsxSubjects = getXlsxSubjects("data/svod_vedomost_45_gruppa.xlsx")
+
+        // 1) Ищем пересечение (автоматическое совпадение)
+        val matched = docxSubjects.intersect(xlsxSubjects)
+
+        // 2) Заполняем autoMapping для совпавших
+        autoMapping.clear()
+        autoMapping.putAll(matched.associateWith { it }) // docx->xlsx такое же название
+
+        // 3) Оставшиеся в docx (unmatched) и оставшиеся в xlsx (unmatched)
+        val unmatchedDocx = docxSubjects - matched
+        val unmatchedXlsx = xlsxSubjects - matched
+
+        // 4) Формируем manualMatchingList для таблицы
+        manualMatchingList.clear()
+        unmatchedDocx.forEach { docSubj ->
+            manualMatchingList.add(MatchingSubject(docxSubject = docSubj, xlsxSubject = null))
+        }
+        matchingTableView.items = manualMatchingList
+
+        // Заполняем ComboBox списком предметов unmatchedXlsx
+        fillComboBoxInTable(unmatchedXlsx.toList())
+    }
+
+    /**
+     * Собираем итоговую карту docxSubject -> xlsxSubject
+     * с учётом и autoMapping, и ручного сопоставления.
+     */
+    private fun getFinalMapping(): Map<String, String> {
+        // 1) Копируем «автоматические» пары
+        val result = autoMapping.toMutableMap()
+
+        // 2) Добавляем то, что выбрал пользователь вручную
+        for (ms in manualMatchingList) {
+            val docx = ms.docxSubject
+            val xlsx = ms.xlsxSubject
+            if (!xlsx.isNullOrBlank()) {
+                result[docx] = xlsx
+            }
+        }
+        return result
+    }
+
+    // ------------------------------------------------------------------------
+    // Кнопка выбора файла (примерно как у вас)
+    // ------------------------------------------------------------------------
+    @FXML
+    fun onFileChooseButtonClick(event: ActionEvent) {
+        val fileChooser = FileChooser()
+        val extFilter = FileChooser.ExtensionFilter("Текстовые файлы", "*.txt", "*.csv")
+        fileChooser.extensionFilters.add(extFilter)
+
+        val stage = (event.source as Button).scene.window as Stage
+        val selectedFile: File? = fileChooser.showOpenDialog(stage)
+        selectedFile?.let {
+            certNumb.text = it.absolutePath
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Кнопка "Hello" - генерируем дипломы
+    // ------------------------------------------------------------------------
+    @FXML
+    fun onHelloButtonClick() {
+        // 1) Собираем итоговую карту предметов (docx->xlsx)
+        val finalMapping = getFinalMapping()
+
+        // 2) Загружаем данные по студентам из Excel (оценки)
+        val excelFilePath = "data/svod_vedomost_45_gruppa.xlsx"
+        val studentData = loadStudentData(excelFilePath)
+
+        val templatePath = "data/template.docx"
+
+        // Глобальный список "не найденных" предметов (если даже после сопоставления что-то не нашлось)
+        val globalUnmatchedSubjects = mutableSetOf<String>()
+
+        // 3) Генерируем для каждого студента документ
+        studentData.forEach { student ->
+            val studentName = student["ФИО"] as String
+            @Suppress("UNCHECKED_CAST")
+            val grades = student["Grades"] as Map<String, List<String>>
+
+            // Создаём папку для студента
+            val studentFolder = File("data/${studentName.replace(" ", "_")}")
+            if (!studentFolder.exists()) {
+                studentFolder.mkdir()
+            }
+
+            val fixedDocPath = "${studentFolder.path}/fixed_${studentName.replace(" ", "_")}.docx"
+            FileInputStream(templatePath).use { fis ->
+                XWPFDocument(fis).use { document ->
+                    // Заполняем ФИО/сертификат
+                    replacePlaceholders(document, studentName)
+
+                    // Собираем локальный unmatched
+                    val unmatchedSubjects = mutableListOf<String>()
+
+                    // Заполняем оценки в таблицах документа
+                    updateGradesInDocument(document, grades, unmatchedSubjects, finalMapping)
+
+                    // Сохраняем изменённый документ
+                    FileOutputStream(fixedDocPath).use { fos ->
+                        document.write(fos)
+                    }
+
+                    // Добавляем в глобальный список
+                    globalUnmatchedSubjects.addAll(unmatchedSubjects)
+                }
+            }
+        }
+
+        // 4) Покажем «не нашедшиеся» в отдельной таблице (unmatchedTableView)
+        val errorsList = globalUnmatchedSubjects.map { Errors(it) }
+        //unmatchedTableView.items = FXCollections.observableArrayList(errorsList)
+
+        // (опционально) Можно вывести сообщение, что дипломы сгенерированы
+        println("Diplomas generated. Unmatched: $globalUnmatchedSubjects")
+    }
+
+    // ------------------------------------------------------------------------
+    // ЧТЕНИЕ / ПАРСИНГ ШАБЛОНА DOCX (предметы)
+    // ------------------------------------------------------------------------
+    private fun getDocxSubjects(templatePath: String): Set<String> {
+        val subjects = mutableSetOf<String>()
+        FileInputStream(templatePath).use { fis ->
+            XWPFDocument(fis).use { document ->
+                // Предположим, что предметы - в 0-й ячейке каждой строки
+                for (table in document.tables) {
+                    for (row in table.rows) {
+                        val cell0 = row.getCell(0)
+                        val text = cell0?.text?.trim() ?: ""
+                        if (text.isNotBlank()) {
+                            subjects.add(text)
+                        }
+                    }
+                }
+            }
+        }
+        return subjects
+    }
+
+    // ------------------------------------------------------------------------
+    // ЧТЕНИЕ / ПАРСИНГ EXCEL (предметы)
+    // ------------------------------------------------------------------------
+    private fun getXlsxSubjects(filePath: String): Set<String> {
+        val result = mutableSetOf<String>()
+        FileInputStream(filePath).use { fis ->
+            XSSFWorkbook(fis).use { workbook ->
+                val sheet = workbook.getSheetAt(0)
+                // Предположим, что строки с названиями предметов в "шапке" на rowIndex=4
+                val headerRow = sheet.getRow(4)
+                for (cellIndex in 0 until headerRow.lastCellNum) {
+                    val subjectCell = headerRow.getCell(cellIndex)
+                    val subject = getCellValueAsString(subjectCell).trim()
+                    if (subject.isNotBlank()) {
+                        result.add(subject)
+                    }
+                }
+            }
+        }
+        return result
+    }
+
+    // ------------------------------------------------------------------------
+    // ЗАГРУЗКА ВСЕХ СТУДЕНТОВ И ИХ ОЦЕНОК из EXCEL
+    // ------------------------------------------------------------------------
+    private fun loadStudentData(filePath: String): List<Map<String, Any>> {
+        val studentData = mutableListOf<Map<String, Any>>()
+        FileInputStream(filePath).use { fis ->
+            XSSFWorkbook(fis).use { workbook ->
+                val sheet = workbook.getSheetAt(0)
+
+                // Начинаем, к примеру, с 6-й строки, где уже пошли реальные студенты
+                for (rowNum in 6 until sheet.physicalNumberOfRows) {
+                    val row = sheet.getRow(rowNum)
+                    if (row != null) {
+                        val studentName = getCellValueAsString(row.getCell(2)).trim()
+                        // Собираем оценки в Map<subject, listOf(grades)>
+                        val gradesMap = mutableMapOf<String, MutableList<String>>()
+
+                        // Считаем, что названия предметов - в row=4 (как и выше)
+                        val headerRow = sheet.getRow(4)
+                        for (cellIndex in 0 until headerRow.lastCellNum) {
+                            val subject = getCellValueAsString(headerRow.getCell(cellIndex)).trim()
+                            if (subject.isNotBlank()) {
+                                val grade = getCellValueAsString(row.getCell(cellIndex))
+                                gradesMap.computeIfAbsent(subject) { mutableListOf() }.add(grade)
+                            }
+                        }
+                        studentData.add(
+                                mapOf(
+                                        "ФИО" to studentName,
+                                        "Grades" to gradesMap
+                                )
+                        )
+                    }
+                }
+            }
+        }
+        return studentData
+    }
+
+    // ------------------------------------------------------------------------
+    // ЗАМЕНА ПЛЕЙСХОЛДЕРОВ В DOCX (ФИО, номер сертификата и пр.)
+    // ------------------------------------------------------------------------
+    private fun replacePlaceholders(document: XWPFDocument, studentName: String) {
+        // Считываем текущее numberCert
+        val file = File("numberOfCertificate.txt")
+        if (file.exists()) {
+            val rd = BufferedReader(FileReader(file))
+            numberCert = rd.readLine().toIntOrNull() ?: 1
+            rd.close()
+        } else {
+            numberCert = 1
+        }
+
+        // Разбиваем ФИО
+        val parts = studentName.split(" ")
+        val lastName = parts.getOrElse(0) { "" }
+        val firstName = parts.getOrElse(1) { "" }
+        val patronymicAndOther = parts.drop(2).joinToString(" ")
+
+        // Ищем «Фамилия», «Имя», «Отчество», «нмрдп» в тексте
+        document.paragraphs.forEach { paragraph ->
+            paragraph.runs.forEach { run ->
+                val original = run.text()
+                if (original.contains("Фамилия")) {
+                    run.setText(original.replace("Фамилия", lastName), 0)
+                }
+                if (original.contains("Имя")) {
+                    run.setText(run.text().replace("Имя", firstName), 0)
+                }
+                if (original.contains("Отчество")) {
+                    run.setText(run.text().replace("Отчество", patronymicAndOther), 0)
+                }
+                if (original.contains("нмрдп")) {
+                    run.setText(run.text().replace("нмрдп", numberCert.toString()), 0)
+                }
+            }
+        }
+
+        // Инкрементируем
+        numberCert = (numberCert ?: 1) + 1
+
+        // Пишем обратно в файл
+        BufferedWriter(FileWriter(file)).use { writer ->
+            writer.write(numberCert.toString())
+        }
+
+        // Обновляем на UI (TextField)
+        certNumb.text = numberCert.toString()
+    }
+
+    // ------------------------------------------------------------------------
+    // ЗАПОЛНЯЕМ ОЦЕНКИ в DOCX, используя готовое сопоставление (docx->xlsx)
+    // ------------------------------------------------------------------------
+    private fun updateGradesInDocument(
+            document: XWPFDocument,
+            grades: Map<String, List<String>>,
+            unmatchedSubjects: MutableList<String>,
+            finalMapping: Map<String, String>
+    ) {
+        for (table in document.tables) {
+            for (row in table.rows) {
+                val subjectCell = row.getCell(0)
+                val gradeCell = row.getCell(2)
+
+                val docxSubject = subjectCell?.text?.trim().orEmpty()
+                if (docxSubject.isEmpty()) continue
+
+                // Находим, какому xlsxSubject сопоставлен данный docxSubject
+                val xlsxSubject = finalMapping[docxSubject]
+                if (xlsxSubject != null && grades.containsKey(xlsxSubject)) {
+                    val lastGrade = grades[xlsxSubject]?.lastOrNull { it != "+" }
+                    if (lastGrade != null) {
+                        // Переводим 5.0 / 4.0 / 3.0 в слова
+                        val gradeText = when (lastGrade) {
+                            "5.0" -> "отлично"
+                            "4.0" -> "хорошо"
+                            "3.0" -> "удовлетворительно"
+                            else -> "неизвестно"
+                        }
+                        // Заменяем "оценка" в тексте на нужную строку
+                        gradeCell?.paragraphs?.forEach { paragraph ->
+                            replaceTextInParagraph(paragraph, "оценка", gradeText)
+                        }
+                    }
+                } else {
+                    // Если xlsxSubject нет или нет оценок, добавим в unmatched
+                    unmatchedSubjects.add(docxSubject)
+                }
+            }
+        }
+    }
+
+    // Вспомогательный метод для замены текста
+    private fun replaceTextInParagraph(paragraph: XWPFParagraph, textToReplace: String, replacementText: String) {
+        paragraph.runs.forEach { run ->
+            val runText = run.text()
+            if (runText.contains(textToReplace)) {
+                val newText = runText.replace(textToReplace, replacementText)
+                run.setText(newText, 0)
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Универсальный метод для чтения значения ячейки Excel
+    // ------------------------------------------------------------------------
+    private fun getCellValueAsString(cell: Cell?): String {
+        if (cell == null) return ""
+        return when (cell.cellType) {
+            CellType.STRING -> cell.stringCellValue ?: ""
+            CellType.NUMERIC -> cell.numericCellValue.toString()
+            CellType.BOOLEAN -> cell.booleanCellValue.toString()
+            CellType.FORMULA -> when (cell.cachedFormulaResultType) {
+                CellType.NUMERIC -> cell.numericCellValue.toString()
+                CellType.STRING -> cell.richStringCellValue.toString()
+                else -> ""
+            }
+            else -> ""
+        }
+    }
+}
+
+<?xml version="1.0" encoding="UTF-8"?>
+
+<?import javafx.geometry.*?>
+<?import javafx.scene.control.*?>
+<?import javafx.scene.layout.*?>
+
+<?import javafx.scene.control.cell.PropertyValueFactory?>
+<VBox alignment="CENTER" prefHeight="407.0" prefWidth="462.0" spacing="20.0" xmlns="http://javafx.com/javafx/17.0.2-ea" xmlns:fx="http://javafx.com/fxml/1" fx:controller="com.example.diplomagen.HelloController">
+  <padding>
+    <Insets bottom="20.0" left="20.0" right="20.0" top="20.0" />
+  </padding>
+    <TableView fx:id="matchingTableView" layoutX="20.0" layoutY="20.0" prefHeight="200.0" prefWidth="300.0" editable="true">
+        <columns>
+            <!-- Колонка, показывающая предмет из docx -->
+            <TableColumn fx:id="docxSubjectCol" text="Docx Subject" prefWidth="150.0" />
+            <!-- Колонка, где пользователь выбирает предмет из xlsx -->
+            <TableColumn fx:id="xlsxSubjectCol" text="Xlsx Subject" prefWidth="150.0" />
+        </columns>
+    </TableView>
+
+    <!-- Таблица для отображения "ошибок" (unmatched subjects) -->
+    <TableView fx:id="tableView" layoutX="20.0" layoutY="240.0" prefHeight="150.0" prefWidth="300.0" />
+
+    <!-- Кнопка Hello -->
+    <Button fx:id="helloButton" layoutX="340.0" layoutY="20.0" text="Hello" onAction="#onHelloButtonClick" />
+
+    <!-- Поле ввода (или просто отображения) certNumb -->
+    <TextField fx:id="certNumb" layoutX="340.0" layoutY="60.0" prefWidth="120.0" />
+
+    <!-- Пример метки welcomeText -->
+    <Label fx:id="welcomeText" layoutX="340.0" layoutY="100.0" text="Welcome" />
+</VBox>
