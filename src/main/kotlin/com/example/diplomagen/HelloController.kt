@@ -360,26 +360,24 @@ class HelloController {
         // показываем индикатор и статус
         progressIndicator.isVisible = true
         statusLabel.isVisible = true
-        statusLabel.text = "Идёт генерация дипломов..."
+        statusLabel.text = "Идёт генерация документов. Пожалуйста, дождитесь завершения обработки."
 
-        // создаём фоновую задачу
         val task = object : Task<Unit>() {
             override fun call() {
-                // тут просто запускаем старую логику
                 generateDiplomasInternal()
             }
         }
 
-        // когда всё хорошо завершилось
         task.setOnSucceeded {
             progressIndicator.isVisible = false
-            statusLabel.text = "Генерация завершена."
+            statusLabel.text = "Генерация завершена. Диплом и приложение сохранены в папке data."
         }
 
-        // если произошла ошибка
         task.setOnFailed {
             progressIndicator.isVisible = false
-            statusLabel.text = "Ошибка при генерации."
+            val errorMessage = task.exception?.message ?: "Неизвестная ошибка"
+            statusLabel.text = "Ошибка при генерации документов. Проверьте входные файлы и повторите запуск."
+            println("Ошибка генерации документов: $errorMessage")
             task.exception.printStackTrace()
         }
 
